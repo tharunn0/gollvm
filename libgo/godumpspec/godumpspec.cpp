@@ -935,11 +935,17 @@ bool GoDumpHelper::generateBaseType(const DWARFDie &die)
     }
     case dwarf::DW_ATE_unsigned: {
       setTypeAlign(die, bytes);
+      // Go does not support uint128
+      if (bytes > 8)
+        return false;
       buf() << "uint" << bits;
       return true;
     }
     case dwarf::DW_ATE_signed: {
       setTypeAlign(die, bytes);
+      // Go does not support int128
+      if (bytes > 8)
+        return false;
       buf() << "int" << bits;
       return true;
     }
