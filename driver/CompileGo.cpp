@@ -41,25 +41,24 @@ namespace gollvm { namespace arch {
 #include "llvm/Config/llvm-config.h"
 #include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/DiagnosticPrinter.h"
-#include "llvm/IR/IRPrintingPasses.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/LLVMRemarkStreamer.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Verifier.h"
-#include "llvm/MC/SubtargetFeature.h"
+#include "llvm/IRPrinter/IRPrintingPasses.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Option/Arg.h"
 #include "llvm/Option/ArgList.h"
 #include "llvm/Option/OptTable.h"
 #include "llvm/Option/Option.h"
 #include "llvm/Passes/PassBuilder.h"
+#include "llvm/Passes/StandardInstrumentations.h"
 #include "llvm/Remarks/RemarkStreamer.h"
 #include "llvm/Remarks/YAMLRemarkSerializer.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Format.h"
-#include "llvm/Support/Host.h"
 #include "llvm/Support/ManagedStatic.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
@@ -70,11 +69,14 @@ namespace gollvm { namespace arch {
 #include "llvm/Support/Signals.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/ToolOutputFile.h"
+#include "llvm/Support/VirtualFileSystem.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Target/TargetMachine.h"
+#include "llvm/TargetParser/Host.h"
+#include "llvm/TargetParser/SubtargetFeature.h"
 #include "llvm/Transforms/IPO.h"
-#include "llvm/Transforms/IPO/PassManagerBuilder.h"
 #include "llvm/Transforms/Utils.h"
+#include "llvm/Transforms/Utils/AddDiscriminators.h"
 
 #include <sstream>
 
@@ -111,8 +113,10 @@ class CompileGoImpl {
   const char *progname_;
   std::string executablePath_;
   opt::InputArgList &args_;
-  CodeGenOpt::Level cgolvl_;
-  unsigned olvl_;
+  CodeGenOptLevel cgolvl_;
+  OptimizationLevel olvl_;
+  PipelineTuningOptions pto_;
+  std::optional<PGOOptions> pgo_;
   bool hasError_;
   std::unique_ptr<Llvm_backend> bridge_;
   std::unique_ptr<TargetMachine> target_;
@@ -129,8 +133,6 @@ class CompileGoImpl {
   std::string sampleProfileFile_;
   bool enable_gc_;
 
-  void createPasses(legacy::PassManager &MPM,
-                    legacy::FunctionPassManager &FPM);
   void setupGoSearchPath();
   void setCConv();
 
@@ -148,22 +150,13 @@ class CompileGoImpl {
   bool enableVectorization(bool slp);
 };
 
-CompileGoImpl::CompileGoImpl(CompileGo &cg,
-                             ToolChain &tc,
+CompileGoImpl::CompileGoImpl(CompileGo &cg, ToolChain &tc,
                              const std::string &executablePath)
-    : cg_(cg),
-      triple_(tc.driver().triple()),
-      toolchain_(tc),
-      driver_(tc.driver()),
-      cconv_(CallingConvId::MaxID),
-      progname_(tc.driver().progname()),
-      executablePath_(executablePath),
-      args_(tc.driver().args()),
-      cgolvl_(CodeGenOpt::Default),
-      olvl_(2),
-      hasError_(false),
-      enable_gc_(false)
-{
+    : cg_(cg), triple_(tc.driver().triple()), toolchain_(tc),
+      driver_(tc.driver()), cconv_(CallingConvId::MaxID),
+      progname_(tc.driver().progname()), executablePath_(executablePath),
+      args_(tc.driver().args()), cgolvl_(CodeGenOptLevel::Default),
+      olvl_(OptimizationLevel::O2), hasError_(false), enable_gc_(false) {
   InitializeAllTargets();
   InitializeAllTargetMCs();
   InitializeAllAsmPrinters();
@@ -311,21 +304,28 @@ bool CompileGoImpl::setup(const Action &jobAction)
     }
     switch (lev[0]) {
       case '0':
-        olvl_ = 0;
-        cgolvl_ = CodeGenOpt::None;
+        olvl_ = OptimizationLevel::O0;
+        cgolvl_ = CodeGenOptLevel::None;
         break;
       case '1':
-        olvl_ = 1;
-        cgolvl_ = CodeGenOpt::Less;
+        olvl_ = OptimizationLevel::O1;
+        cgolvl_ = CodeGenOptLevel::Less;
         break;
-      case 's': // TODO: -Os same as -O for now.
+      case 'z':
+        olvl_ = OptimizationLevel::Oz;
+        cgolvl_ = CodeGenOptLevel::Less;
+        break;
+      case 's':
+        olvl_ = OptimizationLevel::Os;
+        cgolvl_ = CodeGenOptLevel::Less;
+        break;
       case '2':
-        olvl_ = 2;
-        cgolvl_ = CodeGenOpt::Default;
+        olvl_ = OptimizationLevel::O2;
+        cgolvl_ = CodeGenOptLevel::Default;
         break;
       case '3':
-        olvl_ = 3;
-        cgolvl_ = CodeGenOpt::Aggressive;
+        olvl_ = OptimizationLevel::O3;
+        cgolvl_ = CodeGenOptLevel::Aggressive;
         break;
       default:
         errs() << progname_ << ": invalid optimization level.\n";
@@ -333,11 +333,18 @@ bool CompileGoImpl::setup(const Action &jobAction)
     }
   }
 
-  go_no_warn = args_.hasArg(gollvm::options::OPT_w);
-  go_loc_show_column =
-      driver_.reconcileOptionPair(gollvm::options::OPT_fshow_column,
-                                  gollvm::options::OPT_fno_show_column,
-                                  true);
+  pto_.LoopVectorization = enableVectorization(false);
+  pto_.SLPVectorization = enableVectorization(true);
+  pto_.LoopUnrolling = driver_.reconcileOptionPair(gollvm::options::OPT_funroll_loops,
+                                                   gollvm::options::OPT_fno_unroll_loops, true);
+  pto_.LoopInterleaving = driver_.reconcileOptionPair(gollvm::options::OPT_finterleave_loops,
+                                                      gollvm::options::OPT_fno_interleave_loops, true);
+  // Merge identical functions at the LLVM IR level.
+  pto_.MergeFunctions = driver_.reconcileOptionPair(gollvm::options::OPT_fmerge_functions,
+                                                    gollvm::options::OPT_fno_merge_functions, false);
+  // Provide .cgoprofile section for lld to order functions.
+  pto_.CallGraphProfile = driver_.reconcileOptionPair(gollvm::options::OPT_fcg_profile,
+                                                      gollvm::options::OPT_fno_cg_profile, false);
 
   // AutoFDO.
   opt::Arg *sprofarg =
@@ -364,6 +371,29 @@ bool CompileGoImpl::setup(const Action &jobAction)
       sampleProfileFile_ = fname.str();
     }
   }
+
+  pto_.LoopVectorization = enableVectorization(false);
+  pto_.SLPVectorization = enableVectorization(true);
+  pto_.LoopUnrolling =
+      driver_.reconcileOptionPair(gollvm::options::OPT_funroll_loops,
+                                  gollvm::options::OPT_fno_unroll_loops, true);
+  pto_.LoopInterleaving = driver_.reconcileOptionPair(
+      gollvm::options::OPT_finterleave_loops,
+      gollvm::options::OPT_fno_interleave_loops, true);
+  // Merge identical functions at the LLVM IR level.
+  pto_.MergeFunctions = driver_.reconcileOptionPair(
+      gollvm::options::OPT_fmerge_functions,
+      gollvm::options::OPT_fno_merge_functions, false);
+  // Provide .cgoprofile section for lld to order functions.
+  pto_.CallGraphProfile =
+      driver_.reconcileOptionPair(gollvm::options::OPT_fcg_profile,
+                                  gollvm::options::OPT_fno_cg_profile, false);
+
+  go_no_warn = args_.hasArg(gollvm::options::OPT_w);
+  go_loc_show_column =
+      driver_.reconcileOptionPair(gollvm::options::OPT_fshow_column,
+                                  gollvm::options::OPT_fno_show_column,
+                                  true);
 
   // Capture optimization record.
   opt::Arg *optrecordarg =
@@ -420,7 +450,7 @@ bool CompileGoImpl::setup(const Action &jobAction)
   llvm::DebugCompressionType dct = llvm::DebugCompressionType::None;
   if (!driver_.determineDebugCompressionType(&dct))
     return false;
-  Options.CompressDebugSections = dct;
+  Options.MCOptions.CompressDebugSections = dct;
 
   // FIXME: this hard-wires on the equivalent of -ffunction-sections
   // and -fdata-sections, since there doesn't seem to be a high-level
@@ -473,7 +503,7 @@ bool CompileGoImpl::setup(const Action &jobAction)
     return false;
 
   // Create target machine
-  Optional<llvm::CodeModel::Model> CM = None;
+  std::optional<llvm::CodeModel::Model> CM = {};
   target_.reset(
       TheTarget->createTargetMachine(triple_.getTriple(),
                                      targetCpuAttr_, targetFeaturesAttr_,
@@ -497,7 +527,7 @@ bool CompileGoImpl::initBridge()
       std::make_unique<BEDiagnosticHandler>(&this->hasError_,
                                             this->remarkCtl_));
 
-  llvm::Optional<unsigned> enable_gc =
+  std::optional<unsigned> enable_gc =
       driver_.getLastArgAsInteger(gollvm::options::OPT_enable_gc_EQ, 0u);
   enable_gc_ = enable_gc && *enable_gc;
 
@@ -523,7 +553,7 @@ bool CompileGoImpl::initBridge()
   bridge_.reset(new Llvm_backend(context_, module_.get(), linemap_.get(), addrspace, triple_, cconv_));
 
   // Honor inline, tracelevel cmd line options
-  llvm::Optional<unsigned> tl =
+  std::optional<unsigned> tl =
       driver_.getLastArgAsInteger(gollvm::options::OPT_tracelevel_EQ, 0u);
   if (!tl)
     return false;
@@ -601,7 +631,7 @@ bool CompileGoImpl::initBridge()
                                   true);
   args.compiling_runtime =
       args_.hasArg(gollvm::options::OPT_fgo_compiling_runtime);
-  llvm::Optional<int> del =
+  std::optional<int> del =
       driver_.getLastArgAsInteger(gollvm::options::OPT_fgo_debug_escape_EQ, 0);
   if (!del)
     return false;
@@ -759,7 +789,7 @@ bool CompileGoImpl::invokeFrontEnd()
     bridge_->dumpModule();
   if (!args_.hasArg(gollvm::options::OPT_noverify) && !go_be_saw_errors())
     bridge_->verifyModule();
-  llvm::Optional<unsigned> tl =
+  std::optional<unsigned> tl =
       driver_.getLastArgAsInteger(gollvm::options::OPT_tracelevel_EQ, 0u);
   if (*tl)
     std::cerr << "linemap stats:" << linemap_->statistics() << "\n";
@@ -780,7 +810,7 @@ bool CompileGoImpl::invokeFrontEnd()
 
 bool CompileGoImpl::enableVectorization(bool slp)
 {
-  bool enable = (olvl_ > 1);
+  bool enable = (olvl_.getSpeedupLevel() > 1);
   if (slp)
     return driver_.reconcileOptionPair(gollvm::options::OPT_fslp_vectorize,
                                        gollvm::options::OPT_fno_slp_vectorize,
@@ -791,108 +821,116 @@ bool CompileGoImpl::enableVectorization(bool slp)
                                        enable);
 }
 
-static void addAddDiscriminatorsPass(const llvm::PassManagerBuilder &Builder,
-                                     llvm::legacy::PassManagerBase &PM) {
-  PM.add(createAddDiscriminatorsPass());
-}
-
-void CompileGoImpl::createPasses(legacy::PassManager &MPM,
-                                 legacy::FunctionPassManager &FPM)
+bool CompileGoImpl::invokeBackEnd(const Action &jobAction)
 {
-  if (args_.hasArg(gollvm::options::OPT_disable_llvm_passes))
-    return;
+  LoopAnalysisManager lam;
+  FunctionAnalysisManager fam;
+  CGSCCAnalysisManager gcam;
+  ModuleAnalysisManager mam;
 
-  // FIXME: support LTO, ThinLTO, PGO
+  bool debugPassStructure = false;
+  bool debugPassManager = args_.hasArg(gollvm::options::OPT_fdebug_pass_manager);
+  bool verifyEach = args_.hasArg(gollvm::options::OPT_fverify_each);
+  PassInstrumentationCallbacks pic;
+  PrintPassOptions printPassOpts;
+  printPassOpts.Indent = debugPassStructure;
+  printPassOpts.SkipAnalyses = debugPassStructure;
+  StandardInstrumentations si(context_, debugPassManager || debugPassStructure,
+                              verifyEach, printPassOpts);
 
-  PassManagerBuilder pmb;
+  // TODO: Maybe better to keep some kind of pass table.
+  pic.addClassToPassName("GoStatepoints", "go-statepoints");
+  pic.addClassToPassName("GoSafeGetgPass", "go-safegetg");
+  pic.addClassToPassName("RemoveAddrSpacePass", "remove-addrspacecast");
 
-  // Configure the inliner
-  if (args_.hasArg(gollvm::options::OPT_fno_inline) || olvl_ == 0) {
-    // Nothing here at the moment. There is go:noinline, but no equivalent
-    // of go:alwaysinline.
-  } else {
-    bool disableInlineHotCallSite = false; // for autofdo, not yet supported
-    pmb.Inliner =
-        createFunctionInliningPass(olvl_, 2, disableInlineHotCallSite);
+  si.registerCallbacks(pic);
+
+  PassBuilder pb(target_.get(), pto_, pgo_, &pic);
+
+  // Register the target library analysis directly and give it a customized
+  // preset TLI.
+  tlii_.reset(new TargetLibraryInfoImpl(triple_));
+  fam.registerPass([this] { return TargetLibraryAnalysis(*tlii_); });
+
+  // Register all the basic analyses with the managers.
+  pb.registerModuleAnalyses(mam);
+  pb.registerCGSCCAnalyses(gcam);
+  pb.registerFunctionAnalyses(fam);
+  pb.registerLoopAnalyses(lam);
+  pb.crossRegisterProxies(lam, fam, gcam, mam);
+
+  bool disablePasses =  args_.hasArg(gollvm::options::OPT_disable_llvm_passes);
+  ThinOrFullLTOPhase lto_phase = ThinOrFullLTOPhase::None;
+
+  ModulePassManager modulePasses;
+  if (!disablePasses) {
+    if (olvl_ == OptimizationLevel::O0) {
+
+      modulePasses = pb.buildO0DefaultPipeline(olvl_, lto_phase);
+    } else if (lto_phase == ThinOrFullLTOPhase::ThinLTOPreLink) {
+      modulePasses = pb.buildThinLTOPreLinkDefaultPipeline(olvl_);
+    } else if (lto_phase == ThinOrFullLTOPhase::FullLTOPreLink) {
+      modulePasses = pb.buildLTOPreLinkDefaultPipeline(olvl_);
+    } else {
+      modulePasses = pb.buildPerModuleDefaultPipeline(olvl_);
+    }
   }
 
-  pmb.OptLevel = olvl_;
-  pmb.SizeLevel = 0; // TODO: decide on right value here
-  pmb.PrepareForThinLTO = false;
-  pmb.PrepareForLTO = false;
-  pmb.SLPVectorize = enableVectorization(true);
-  pmb.LoopVectorize = enableVectorization(false);
+  bool needDwarfDiscr = !sampleProfileFile_.empty();
 
-  bool needDwarfDiscr = false;
-  if (! sampleProfileFile_.empty()) {
-    pmb.PGOSampleUse = sampleProfileFile_;
-    needDwarfDiscr = true;
-  }
   opt::Arg *dbgprofarg =
       args_.getLastArg(gollvm::options::OPT_fdebug_info_for_profiling,
                        gollvm::options::OPT_fno_debug_info_for_profiling);
   if (dbgprofarg) {
-    if (dbgprofarg->getOption().matches(gollvm::options::OPT_fdebug_info_for_profiling))
+    if (dbgprofarg->getOption().matches(
+            gollvm::options::OPT_fdebug_info_for_profiling))
       needDwarfDiscr = true;
     else
       needDwarfDiscr = false;
   }
-  if (needDwarfDiscr)
-    pmb.addExtension(llvm::PassManagerBuilder::EP_EarlyAsPossible,
-                           addAddDiscriminatorsPass);
-
-
-  FPM.add(new TargetLibraryInfoWrapperPass(*tlii_));
-  if (! args_.hasArg(gollvm::options::OPT_noverify))
-    FPM.add(createVerifierPass());
-
-  pmb.populateFunctionPassManager(FPM);
-  pmb.populateModulePassManager(MPM);
-}
-
-bool CompileGoImpl::invokeBackEnd(const Action &jobAction)
-{
-  tlii_.reset(new TargetLibraryInfoImpl(triple_));
-
-  // Set up module and function passes
-  legacy::PassManager modulePasses;
-  modulePasses.add(
-      createTargetTransformInfoWrapperPass(target_->getTargetIRAnalysis()));
-  legacy::FunctionPassManager functionPasses(module_.get());
-  functionPasses.add(
-      createTargetTransformInfoWrapperPass(target_->getTargetIRAnalysis()));
-  createPasses(modulePasses, functionPasses);
+  if (needDwarfDiscr) {
+    pb.registerPipelineStartEPCallback([](llvm::ModulePassManager &MPM,
+                                          llvm::OptimizationLevel) {
+      MPM.addPass(createModuleToFunctionPassAdaptor(AddDiscriminatorsPass()));
+    });
+  }
 
   // Disable inlining getg in some cases on x86_64.
   if (triple_.getArch() == llvm::Triple::x86_64) {
-      modulePasses.add(createGoSafeGetgPass());
+    modulePasses.addPass(GoSafeGetgPass());
   }
 
   // Add statepoint insertion pass to the end of optimization pipeline,
   // right before lowering to machine IR.
   if (enable_gc_) {
-    modulePasses.add(createGoStatepointsLegacyPass());
-    modulePasses.add(createRemoveAddrSpacePass(target_->createDataLayout()));
+    modulePasses.addPass(GoStatepoints());
+    modulePasses.addPass(RemoveAddrSpacePass(target_->createDataLayout()));
   }
 
+  // We still use the legacy PM to run the codegen pipeline since the new PM
+  // does not work with the codegen pipeline.
   legacy::PassManager codeGenPasses;
   bool noverify = args_.hasArg(gollvm::options::OPT_noverify);
-  CodeGenFileType ft = (jobAction.type() == Action::A_CompileAndAssemble ?
-                        CGFT_ObjectFile : CGFT_AssemblyFile);
 
   // Add passes to emit bitcode or LLVM IR as appropriate. Here we mimic
   // clang behavior, which is to emit bitcode when "-emit-llvm" is specified
   // but an LLVM IR dump of "-S -emit-llvm" is used.
   raw_pwrite_stream *OS = &asmout_->os();
   if (args_.hasArg(gollvm::options::OPT_emit_llvm)) {
+    if (!noverify) {
+      modulePasses.addPass(VerifierPass());
+    }
     bool bitcode = !args_.hasArg(gollvm::options::OPT_S);
     bool preserveUseLists =
         driver_.reconcileOptionPair(gollvm::options::OPT_emit_llvm_uselists,
                                     gollvm::options::OPT_no_emit_llvm_uselists,
                                     false);
-    modulePasses.add(bitcode ?
-                     createBitcodeWriterPass(*OS, preserveUseLists) :
-                     createPrintModulePass(*OS, "", preserveUseLists));
+    if (bitcode) {
+      modulePasses.addPass(BitcodeWriterPass(*OS, preserveUseLists,
+                                             /* ThinLTO summary */ false));
+    } else {
+      modulePasses.addPass(PrintModulePass(*OS, "", preserveUseLists));
+    }
     goto run;
   }
 
@@ -909,7 +947,11 @@ bool CompileGoImpl::invokeBackEnd(const Action &jobAction)
   // LLVMTargetMachine::addPassesToEmitFile (and its callee).
   // TODO: error check.
   {
-    LLVMTargetMachine *lltm = (LLVMTargetMachine*)(target_.get()); // FIXME: TargetMachine doesn't support llvm::cast?
+    CodeGenFileType ft = (jobAction.type() == Action::A_CompileAndAssemble
+                              ? CodeGenFileType::ObjectFile
+                              : CodeGenFileType::AssemblyFile);
+    llvm::TargetMachine *lltm =
+        target_.get(); // FIXME: TargetMachine doesn't support llvm::cast?
     TargetPassConfig *passConfig = lltm->createPassConfig(codeGenPasses);
     // Set PassConfig options provided by TargetMachine.
     passConfig->setDisableVerify(noverify);
@@ -932,15 +974,8 @@ bool CompileGoImpl::invokeBackEnd(const Action &jobAction)
   }
 
 run:
-  // Here we go... first function passes
-  functionPasses.doInitialization();
-  for (Function &F : *module_.get())
-    if (!F.isDeclaration())
-      functionPasses.run(F);
-  functionPasses.doFinalization();
-
   // ... then module passes
-  modulePasses.run(*module_.get());
+  modulePasses.run(*module_.get(), mam);
 
   // ... and finally code generation
   if (!args_.hasArg(gollvm::options::OPT_emit_llvm))

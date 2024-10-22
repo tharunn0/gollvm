@@ -11,6 +11,10 @@
 
 #include "llvm/ADT/SmallVector.h"
 
+#include "GoSafeGetg.h"
+#include "GoStatepoints.h"
+#include "RemoveAddrSpace.h"
+
 namespace llvm {
 
 class DataLayout;
@@ -25,14 +29,14 @@ void initializeGoNilChecksPass(PassRegistry&);
 void initializeGoSafeGetgPass(PassRegistry&);
 void initializeGoStatepointsLegacyPassPass(PassRegistry&);
 void initializeGoWrappersPass(PassRegistry&);
-void initializeRemoveAddrSpacePassPass(PassRegistry&);
+void initializeRemoveAddrSpaceWrapperPass(PassRegistry&);
 
 FunctionPass *createGoAnnotationPass();
 FunctionPass *createGoNilChecksPass();
 ModulePass *createGoSafeGetgPass();
 ModulePass *createGoStatepointsLegacyPass();
 FunctionPass *createGoWrappersPass();
-ModulePass *createRemoveAddrSpacePass(const DataLayout&);
+ModulePass *createRemoveAddrSpaceWrapper(const DataLayout&);
 
 void linkGoGC();
 void linkGoGCPrinter();

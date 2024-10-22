@@ -275,6 +275,26 @@ def fslp_vectorize : Flag<["-"], "fslp-vectorize">, Group<f_Group>,
 def fno_slp_vectorize : Flag<["-"], "fno-slp-vectorize">, Group<f_Group>,
   HelpText<"Disable the superword-level parallelism vectorization passes">;
 
+def fmerge_functions : Flag<["-"], "fmerge-functions">, Group<f_Group>,
+    HelpText<"Enable merging identical functions">;
+def fno_merge_functions : Flag<["-"], "fno-merge-functions">, Group<f_Group>,
+    HelpText<"Disable merging identical functions">;
+
+def funroll_loops : Flag<["-"], "funroll-loops">, Group<f_Group>,
+    HelpText<"Enable loop unrolling">;
+def fno_unroll_loops : Flag<["-"], "fno-unroll-loops">, Group<f_Group>,
+    HelpText<"Disable loop unrolling">;
+
+def finterleave_loops : Flag<["-"], "finterleave-loops">, Group<f_Group>,
+    HelpText<"Enable loop interleaving">;
+def fno_interleave_loops : Flag<["-"], "fno-interleave-loops">, Group<f_Group>,
+    HelpText<"Disable loop interleaving">;
+
+def fcg_profile : Flag<["-"], "fcg-profile">, Group<f_Group>,
+    HelpText<"Enable linker re-ordering functions by CG profile (supported by LLD)">;
+def fno_cg_profile : Flag<["-"], "fno-cg-profile">, Group<f_Group>,
+    HelpText<"Disable linker re-ordering functions by CG profile">;
+
 def ffp_contract_EQ : Joined<["-"], "ffp-contract=">, Group<f_Group>,
   HelpText<"Form fused FP ops (e.g. FMAs): fast (everywhere)"
   " | on (according to FP_CONTRACT pragma, default) | off (never fuse)">,
@@ -443,9 +463,6 @@ def fbounds_check : Flag<["-"], "fbounds-check">,
 def finline_functions : Flag<["-"], "finline-functions">,
     Flags<[Ignored]>, HelpText<"This option is ignored">;
 
-def funroll_loops : Flag<["-"], "funroll-loops">,
-    Flags<[Ignored]>, HelpText<"This option is ignored">;
-
 def pedantic_errors : Flag<["-"], "pedantic-errors">,
     Flags<[Ignored]>, HelpText<"This option is ignored">;
 
@@ -519,3 +536,9 @@ def gcc_toolchain_EQ : Joined<["--"], "gcc-toolchain=">, Flags<[DriverOption]>,
 
 def enable_gc_EQ : Joined<["-"], "enable-gc=">,
   HelpText<"Enable stack map generation">;
+
+def fdebug_pass_manager : Flag<["-"], "fdebug-pass-manager">,
+  HelpText<"Print passes run and other information for debugging the pass manager">;
+
+def fverify_each : Flag<["-"], "fverify-each">,
+  HelpText<"Run verification after each pass in new pass manager">;

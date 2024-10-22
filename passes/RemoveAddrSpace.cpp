@@ -1,4 +1,4 @@
-//===--- GoStackMap.cpp ---------------------------------------------------===//
+//===--- RemoveAddrSpace.cpp ----------------------------------------------===//
 //
 // Copyright 2018 The Go Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style
@@ -12,6 +12,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "RemoveAddrSpace.h"
 #include "GollvmPasses.h"
 
 #include "llvm/ADT/DenseSet.h"
@@ -27,21 +28,8 @@ using namespace llvm;
 
 namespace {
 
-class RemoveAddrSpacePass : public ModulePass {
- public:
-  static char ID;
-
-  RemoveAddrSpacePass() : ModulePass(ID), DL("") {}
-
-  RemoveAddrSpacePass(const DataLayout &DL) : ModulePass(ID), DL(DL) {
-    initializeRemoveAddrSpacePassPass(
-        *PassRegistry::getPassRegistry());
-  }
-
-  bool runOnModule(Module &M) override;
-
- private:
-  Type *IntTy; // type of uintptr_t, used to cast pointer to/from integer
+class RemoveAddrSpace {
+  Type *IntTy {nullptr}; // type of uintptr_t, used to cast pointer to/from integer
   DataLayout DL; // data layout without non-integral pointer, passed in from the driver
   DenseSet<Constant*> Visited; // handle circular references
 
@@ -49,20 +37,44 @@ class RemoveAddrSpacePass : public ModulePass {
   // of ptr-to-int and int-to-ptr casts, as codegen cannot handle
   // addrspacecast in static initializer.
   void removeAddrSpaceCast(Constant *C);
+
+public:
+  RemoveAddrSpace(const DataLayout &DL) : DL(DL) {}
+  bool runOnModule(Module &M);
+};
+
+
+class RemoveAddrSpaceWrapper : public ModulePass {
+  DataLayout DL;
+
+ public:
+  static char ID;
+
+  RemoveAddrSpaceWrapper() : ModulePass(ID), DL("") {}
+
+  RemoveAddrSpaceWrapper(const DataLayout &DL) : ModulePass(ID), DL(DL) {
+    initializeRemoveAddrSpaceWrapperPass(
+        *PassRegistry::getPassRegistry());
+  }
+
+  bool runOnModule(Module &M) override {
+    RemoveAddrSpace R(DL);
+    return R.runOnModule(M);
+  }
 };
 
 } // namespace
 
-char RemoveAddrSpacePass::ID = 0;
-INITIALIZE_PASS(RemoveAddrSpacePass, "remove-addrspacecast",
+char RemoveAddrSpaceWrapper::ID = 0;
+INITIALIZE_PASS(RemoveAddrSpaceWrapper, "remove-addrspacecast",
                 "Remove addrspacecast instructions", false,
                 false)
-ModulePass *llvm::createRemoveAddrSpacePass(const DataLayout &DL) {
-  return new RemoveAddrSpacePass(DL);
+ModulePass *llvm::createRemoveAddrSpaceWrapper(const DataLayout &DL) {
+  return new RemoveAddrSpaceWrapper(DL);
 }
 
 void
-RemoveAddrSpacePass::removeAddrSpaceCast(Constant *C) {
+RemoveAddrSpace::removeAddrSpaceCast(Constant *C) {
   if (Visited.count(C))
     return;
   Visited.insert(C);
@@ -86,7 +98,7 @@ RemoveAddrSpacePass::removeAddrSpaceCast(Constant *C) {
 }
 
 bool
-RemoveAddrSpacePass::runOnModule(Module &M) {
+RemoveAddrSpace::runOnModule(Module &M) {
   // At this point we no longer need non-integral pointers.
   // Set data layout back to default.
   M.setDataLayout(DL);
@@ -96,4 +108,11 @@ RemoveAddrSpacePass::runOnModule(Module &M) {
     if (GV.hasInitializer())
       removeAddrSpaceCast(GV.getInitializer());
   return true;
+}
+
+PreservedAnalyses llvm::RemoveAddrSpacePass::run(Module &M,
+                                                 ModuleAnalysisManager &AM) {
+  RemoveAddrSpace R(DL);
+  R.runOnModule(M);
+  return PreservedAnalyses::all();
 }

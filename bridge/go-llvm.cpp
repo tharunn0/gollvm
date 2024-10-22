@@ -412,10 +412,7 @@ llvm::Function *Llvm_backend::dummyPersonalityFunction()
 Bfunction *Llvm_backend::createIntrinsicFcn(const std::string &name,
                                             llvm::Function *fcn)
 {
-  llvm::PointerType *llpft =
-      llvm::cast<llvm::PointerType>(fcn->getType());
-  llvm::FunctionType *llft =
-      llvm::cast<llvm::FunctionType>(llpft->getElementType());
+  llvm::FunctionType *llft = fcn->getFunctionType();
   BFunctionType *fcnType = makeAuxFcnType(llft);
   Location pdcl = linemap()->get_predeclared_location();
   Bfunction *bfunc = new Bfunction(fcn, fcnType, name, name, pdcl,
@@ -567,18 +564,10 @@ Bexpression *Llvm_backend::genCircularConversion(Btype *toType,
   llvm::Type *vt = val->getType();
   assert(vt->isPointerTy());
   llvm::Type *llToType = toType->type();
-  if (expr->varExprPending()) {
-    llvm::Type *et = expr->btype()->type();
-    if (vt->getPointerElementType() == et)
-      llToType = llvm::PointerType::get(llToType, vt->getPointerAddressSpace());
-  }
   if (vt == llToType)
     return expr;
 
-  std::string tag(namegen("cast"));
-  LIRBuilder builder(context_, llvm::ConstantFolder());
-  llvm::Value *bitcast = builder.CreatePointerBitCastOrAddrSpaceCast(val, llToType, tag);
-  return nbuilder_.mkConversion(toType, bitcast, expr, loc);
+  return nbuilder_.mkConversion(toType, val, expr, loc);
 }
 
 Bexpression *Llvm_backend::genLoad(Bexpression *expr,
@@ -593,6 +582,7 @@ Bexpression *Llvm_backend::genLoad(Bexpression *expr,
   // pointer types.
   Bexpression *space = expr;
   Btype *loadResultType;
+  bool needs_extra_deref = false;
   if (btype) {
     loadResultType = btype;
     Btype *tctyp = circularTypeLoadConversion(expr->btype());
@@ -600,6 +590,21 @@ Bexpression *Llvm_backend::genLoad(Bexpression *expr,
       space = genCircularConversion(pointer_type(tctyp), expr, loc);
       loadResultType = tctyp;
     }
+    int flavor = expr->flavor();
+    // In most cases loadResultType is the same as value llvm type,
+    // or they're both pointers. Still in some cases we need additional
+    // level of indirection. This happens when:
+    // 1. expr is used to access variable, structure field or is a compound
+    //    expression. Those expression's llvm value is alloca or GEP, which
+    //    is actually a pointer to a value, not value itself.
+    // 2. expr is dereference (N_Deref), which has not yet been fully handled
+    //    by the bridge. In such case the load instruction has not yet been
+    //    generated.
+    if (!loadResultType->type()->isPointerTy())
+      needs_extra_deref =
+          ((flavor == N_Deref && expr->varExprPending()) || flavor == N_Var ||
+           flavor == N_StructField || flavor == N_Compound);
+
   } else {
     // Here we are resolving a pending var expression. The LLVM
     // value should already be pointer to the expression type.
@@ -608,18 +613,10 @@ Bexpression *Llvm_backend::genLoad(Bexpression *expr,
   }
 
   llvm::Value *spaceVal = space->value();
-  if (spaceVal == nil_pointer_expression()->value()) {
-    llvm::Function *dummyFcn = errorFunction_->function();
-    BlockLIRBuilder builder(dummyFcn, this);
-    llvm::Type *spaceTyp = llvm::PointerType::get(loadResultType->type(), addressSpace_);
-    std::string tag(namegen("cast"));
-    spaceVal = builder.CreateBitCast(spaceVal, spaceTyp, tag);
-    space->appendInstructions(builder.instructions());
-  }
-
-  llvm::PointerType *llpt =
-      llvm::cast<llvm::PointerType>(spaceVal->getType());
-  llvm::Type *llrt = llpt->getElementType();
+  llvm::Type *llrt = loadResultType->type();
+  if (needs_extra_deref)
+    llrt = llvm::PointerType::get(
+        llrt, expr->btype()->type()->getPointerAddressSpace());
 
   // If this type meets our criteria (composite/aggregate whose
   // size is above a certain threshhold) then assume that the
@@ -631,13 +628,11 @@ Bexpression *Llvm_backend::genLoad(Bexpression *expr,
     std::string ldname(tag);
     ldname += ".ld";
     ldname = namegen(ldname);
-    llvm::Type *vt = spaceVal->getType()->getPointerElementType();
     llvm::Instruction *insBefore = nullptr;
-    llvm::Align ldAlign = datalayout_->getABITypeAlign(vt);
+    llvm::Align ldAlign = datalayout_->getABITypeAlign(llrt);
     bool isVolatile = false;
-    llvm::Instruction *loadInst = new llvm::LoadInst(vt, spaceVal, ldname,
-                                                     isVolatile, ldAlign,
-                                                     insBefore);
+    llvm::Instruction *loadInst = new llvm::LoadInst(
+        llrt, spaceVal, ldname, isVolatile, ldAlign, insBefore);
     rval = nbuilder_.mkDeref(loadResultType, loadInst, space, loc);
     rval->appendInstruction(loadInst);
   } else {
@@ -879,17 +874,6 @@ llvm::Value *Llvm_backend::genStore(BlockLIRBuilder *builder,
   // Decide whether we want a simple store instruction or a memcpy.
   if (! useCopyForLoadStore(srcType)) {
 
-    if (srcVal->getType()->isPointerTy()) {
-      llvm::PointerType *dstpt =
-          llvm::cast<llvm::PointerType>(dstType);
-      srcVal = convertForAssignment(srcType, srcVal,
-                                    dstpt->getElementType(), builder);
-    }
-
-    // At this point the types should agree
-    llvm::PointerType *dpt = llvm::cast<llvm::PointerType>(dstType);
-    assert(srcVal->getType() == dpt->getElementType());
-
     // Create and return store
     return builder->CreateStore(srcVal, dstLoc);
   }
@@ -1101,21 +1085,6 @@ Bexpression *Llvm_backend::var_expression(Bvariable *var,
 
   // Normal case
   llvm::Value *varval = var->value();
-
-  // Special case for zero-sized globals. These require a type conversion,
-  // since the underlying definition has been coerced to something with
-  // non-zero size (as a means of avoiding linker misbehavior).
-  Btype *underlyingType = var->underlyingType();
-  if (underlyingType != nullptr) {
-    LIRBuilder irbuilder(context_, llvm::ConstantFolder());
-    std::string tag(namegen("zeroSizeCast"));
-    llvm::Type *toType = llvm::PointerType::get(var->btype()->type(),
-                                                addressSpace_);
-    llvm::Value *bitcast =
-        irbuilder.CreateBitCast(var->value(), toType, tag);
-    varval = bitcast;
-  }
-
   Bexpression *varexp = nbuilder_.mkVar(var, varval, location);
   varexp->setTag(var->name().c_str());
   return varexp;
@@ -1172,13 +1141,13 @@ Bexpression *Llvm_backend::integer_constant_expression(Btype *btype,
   BIntegerType *bit = btype->castToBIntegerType();
   if (bit->isUnsigned()) {
     uint64_t val = checked_convert_mpz_to_int<uint64_t>(mpz_val);
-    llvm::APInt apiv(bit->bits(), val);
+    llvm::APInt apiv(bit->bits(), val, false, true);
     llvm::Constant *lval = llvm::ConstantInt::get(btype->type(), apiv);
     Bexpression *bconst = nbuilder_.mkConst(btype, lval);
     return makeGlobalExpression(bconst, lval, btype, Location());
   } else {
     int64_t val = checked_convert_mpz_to_int<int64_t>(mpz_val);
-    llvm::APInt apiv(bit->bits(), val, true);
+    llvm::APInt apiv(bit->bits(), val, true, true);
     llvm::Constant *lval = llvm::ConstantInt::get(btype->type(), apiv);
     Bexpression *bconst = nbuilder_.mkConst(btype, lval);
     return makeGlobalExpression(bconst, lval, btype, Location());
@@ -1310,11 +1279,9 @@ Bexpression *Llvm_backend::string_constant_expression(const std::string &val)
                     MV_SkipDebug, llvm::GlobalValue::PrivateLinkage,
                     scon, 1);
   llvm::Constant *varval = llvm::cast<llvm::Constant>(svar->value());
-  llvm::Constant *bitcast =
-      llvm::ConstantExpr::getBitCast(varval, stringType()->type());
-  Bexpression *bconst = nbuilder_.mkConst(stringType(), bitcast);
+  Bexpression *bconst = nbuilder_.mkConst(stringType(), varval);
   Bexpression *rval =
-      makeGlobalExpression(bconst, bitcast, stringType(), Location());
+      makeGlobalExpression(bconst, varval, stringType(), Location());
   stringConstantMap_[scon] = rval;
   return rval;
 }
@@ -2159,7 +2126,7 @@ Llvm_backend::makeModuleVar(Btype *btype,
   llvm::Value *old = nullptr;
   if (glob && glob->getLinkage() == linkage) {
     // A global variable with same name already exists.
-    if (glob->getType()->getElementType() == btype->type()) {
+    if (glob->getValueType() == btype->type()) {
       if (isExtInit == MV_NotExternallyInitialized) {
         // A definition overrides a declaration for external var.
         glob->setExternallyInitialized(false);
@@ -2190,16 +2157,12 @@ Llvm_backend::makeModuleVar(Btype *btype,
         // Here we are creating an external declaration
         // of a different type. We make a bitcast to the
         // new type.
-        llvm::Constant *decl = module_->getOrInsertGlobal(gname, btype->type());
-        bool addressTaken = true; // for now
-        Bvariable *bv =
-            new Bvariable(btype, location, gname, GlobalVar, addressTaken, decl);
-        assert(valueVarMap_.find(bv->value()) == valueVarMap_.end());
-        valueVarMap_[bv->value()] = bv;
-        if (genDebug == MV_GenDebug && dibuildhelper() && !errorCount_) {
-          bool exported = (linkage == llvm::GlobalValue::ExternalLinkage);
-          dibuildhelper()->processGlobal(bv, exported);
-        }
+
+        // Starting from LLVM-17 we're no longer using bitcasts
+        // for pointer types
+        auto it = valueVarMap_.find(glob);
+        assert(it != valueVarMap_.end());
+        Bvariable *bv = it->second;
         return bv;
       }
     }
@@ -2239,8 +2202,7 @@ Llvm_backend::makeModuleVar(Btype *btype,
   // Fix up old declaration if there is one
   if (old) {
     assert(llvm::isa<llvm::PointerType>(old->getType()));
-    llvm::Type *declTyp =
-        llvm::cast<llvm::PointerType>(old->getType())->getElementType();
+    llvm::Type *declTyp = llvm::cast<llvm::GlobalValue>(old)->getValueType();
     llvm::Constant *newDecl = module_->getOrInsertGlobal(gname, declTyp);
     old->replaceAllUsesWith(newDecl);
     // NB: previously we had a call to old->deleteValue() here, but this
@@ -2534,7 +2496,7 @@ Bvariable *Llvm_backend::immutable_struct_reference(const std::string &name,
   // A global with the same name already declared?
   llvm::GlobalVariable *glob = module_->getGlobalVariable(gname);
   if (glob) {
-    assert(glob->getType()->getElementType() == btype->type());
+    assert(glob->getValueType() == btype->type());
     auto it = valueVarMap_.find(glob);
     assert(it != valueVarMap_.end());
     Bvariable *bv = it->second;
@@ -2784,17 +2746,17 @@ Bfunction *Llvm_backend::function(Btype *fntype, const std::string &name,
          fns == "runtime.mapaccess2_fast64" ||
          fns == "runtime.mapaccess2_faststr" ||
          fns == "runtime.mapaccess2_fat"))
-      fcn->addFnAttr(llvm::Attribute::ReadOnly);
+      fcn->setOnlyReadsMemory();
 
     // memcmp-like.
     if (fns == "runtime.memequal" ||
         fns == "runtime.cmpstring") {
-      fcn->addFnAttr(llvm::Attribute::ReadOnly);
-      fcn->addFnAttr(llvm::Attribute::ArgMemOnly);
+      fcn->setOnlyReadsMemory();
+      fcn->setOnlyAccessesArgMemory();
     }
 
     if (fns == "runtime.memclrNoHeapPointers")
-      fcn->addFnAttr(llvm::Attribute::ArgMemOnly);
+      fcn->setOnlyAccessesArgMemory();
 
     // These functions are called in unlikely branches. But they
     // themselves are not actually cold in the runtime. So only
@@ -3152,10 +3114,7 @@ GenBlocks::rewriteToMayThrowCall(llvm::CallInst *call,
   // possibly-excepting call with landing pad.
   llvm::SmallVector<llvm::Value *, 8> args(call->arg_begin(), call->arg_end());
   llvm::Value *callop = call->getCalledOperand();
-  llvm::PointerType *pft =
-      llvm::cast<llvm::PointerType>(callop->getType());
-  llvm::FunctionType *fty =
-      llvm::cast<llvm::FunctionType>(pft->getElementType());
+  llvm::FunctionType *fty = call->getFunctionType();
   llvm::InvokeInst *invcall =
       llvm::InvokeInst::Create(fty, callop, contbb, padbb, args,
                                call->getName());
@@ -3284,7 +3243,7 @@ llvm::BasicBlock *GenBlocks::walkExpr(llvm::BasicBlock *curblock,
       changed = true;
     if (dibuildhelper_)
       dibuildhelper_->processExprInst(containingStmt, expr, inst);
-    curblock->getInstList().push_back(inst);
+    inst->insertBefore(*curblock, curblock->end());
     curblock = pair.second;
     newinsts.push_back(inst);
 
@@ -3294,7 +3253,7 @@ llvm::BasicBlock *GenBlocks::walkExpr(llvm::BasicBlock *curblock,
       // current block.
       LIRBuilder builder(context_, llvm::ConstantFolder());
       llvm::Instruction *unreachable = builder.CreateUnreachable();
-      curblock->getInstList().push_back(unreachable);
+      unreachable->insertBefore(*curblock, curblock->end());
       curblock = nullptr;
       changed = true;
 
@@ -3370,7 +3329,7 @@ llvm::BasicBlock *GenBlocks::genIf(Bstatement *ifst,
     else {
       LIRBuilder builder(context_, llvm::ConstantFolder());
       llvm::Instruction *unreachable = builder.CreateUnreachable();
-      tsucc->getInstList().push_back(unreachable);
+      unreachable->insertBefore(*tsucc, tsucc->end());
     }
   }
 
@@ -3383,7 +3342,7 @@ llvm::BasicBlock *GenBlocks::genIf(Bstatement *ifst,
       else {
         LIRBuilder builder(context_, llvm::ConstantFolder());
         llvm::Instruction *unreachable = builder.CreateUnreachable();
-        fsucc->getInstList().push_back(unreachable);
+        unreachable->insertBefore(*fsucc, fsucc->end());
       }
     }
   }
@@ -3578,12 +3537,12 @@ void GenBlocks::genDeferReturn(llvm::BasicBlock *curblock)
       if (&inst == term)
         break; // terminator is handled below
       llvm::Instruction *c = cloneInstruction(&inst, argMap);
-      curblock->getInstList().push_back(c);
+      c->insertBefore(*curblock, curblock->end());
     }
     if (llvm::isa<llvm::InvokeInst>(term)) {
       // This is the call to DEFERRETURN. Copy this then we're done.
       llvm::Instruction *c = cloneInstruction(term, argMap);
-      curblock->getInstList().push_back(c);
+      c->insertBefore(*curblock, curblock->end());
       break;
     }
     // By construction it should be linear code.
@@ -3736,7 +3695,8 @@ llvm::BasicBlock *GenBlocks::populateFinallyBlock(llvm::BasicBlock *finBB,
   // Populate resume block
   builder.SetInsertPoint(finResBB);
   std::string ename(be_->namegen("excv"));
-  llvm::LoadInst *exload = builder.CreateLoad(extmp->getType()->getPointerElementType(), extmp, ename);
+  llvm::Type *vty = llvm::cast<llvm::AllocaInst>(extmp)->getAllocatedType();
+  llvm::LoadInst *exload = builder.CreateLoad(vty, extmp, ename);
   builder.CreateResume(exload);
 
   return finRetBB;
@@ -4021,7 +3981,7 @@ void Llvm_backend::fixupEpilogBlock(Bfunction *bfunction,
       llvm::Value *zv = llvm::Constant::getNullValue(rtyp);
       ri = builder.CreateRet(zv);
     }
-    epilog->getInstList().push_back(ri);
+    ri->insertBefore(*epilog, epilog->end());
   }
 }
 

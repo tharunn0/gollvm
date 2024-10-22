@@ -12,6 +12,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "GoSafeGetg.h"
 #include "GollvmPasses.h"
 
 #include "llvm/IR/BasicBlock.h"
@@ -76,8 +77,7 @@ ModulePass *llvm::createGoSafeGetgPass() { return new GoSafeGetg(); }
 // found, replace it with a call of runtime.getg (i.e. undoing the
 // inlining).
 //
-bool
-GoSafeGetg::runOnModule(Module &M) {
+static bool updateModule(Module &M) {
   GlobalVariable *GV = M.getGlobalVariable("runtime.g");
   if (!GV)
     return false; // no access of g, nothing to do
@@ -131,4 +131,13 @@ GoSafeGetg::runOnModule(Module &M) {
   }
 
   return Changed;
+}
+
+bool GoSafeGetg::runOnModule(Module &M) { return updateModule(M); }
+
+PreservedAnalyses GoSafeGetgPass::run(Module &M, ModuleAnalysisManager &AM) {
+  bool Changed = updateModule(M);
+  if (!Changed)
+    return PreservedAnalyses::all();
+  return PreservedAnalyses::none();
 }
