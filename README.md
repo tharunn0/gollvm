@@ -256,7 +256,7 @@ Please file an issue on the golang [issue tracker](https://github.com/golang/go/
 
 ## How can I go about contributing to gollvm? <a name="contributing"></a>
 
-Please see the Go project guidelines at [https://golang.org/doc/contribute.html](https://golang.org/doc/contribute.html). Changes to [https://go.googlesource.com/gollvm](https://go.googlesource.com/gollvm) can be made by any Go contributor; for changes to gofrontend see [the gccgo guidelines](https://golang.org/doc/gccgo_contribute.html).
+Please see the Go project guidelines at [https://go.dev/doc/contribute](https://go.dev/doc/contribute). Changes to [https://go.googlesource.com/gollvm](https://go.googlesource.com/gollvm) can be made by any Go contributor; for changes to gofrontend see [the gccgo guidelines](https://go.dev/doc/gccgo_contribute.html).
 
 ## Is gollvm a replacement for the main Go compiler? (gc) <a name="replacegc"></a>
 
